@@ -74,7 +74,14 @@ cargo_messages=$(mktemp)
 trap 'rm -f "$cargo_messages"' EXIT INT TERM
 cargo "${cargo_args[@]}" >"$cargo_messages"
 
-runtime_src=$(sed -n '/"reason":"build-script-executed"/ { /\/src\/boxlite#/ { s/.*"out_dir":"\([^"]*\)".*/\1/p; } }' "$cargo_messages" | tail -1)
+runtime_src=$(awk '
+    /"reason":"build-script-executed"/ && /\/src\/boxlite#/ && /"out_dir":"/ {
+        out_dir = $0
+        sub(/^.*"out_dir":"/, "", out_dir)
+        sub(/".*$/, "", out_dir)
+        print out_dir
+    }
+' "$cargo_messages" | tail -1)
 if [ -z "$runtime_src" ] || [ ! -d "$runtime_src/runtime" ]; then
     echo "Cargo did not report a BoxLite runtime directory" >&2
     exit 1
