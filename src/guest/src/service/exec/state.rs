@@ -1,4 +1,4 @@
-use crate::service::exec::exec_handle::ExecHandle;
+use crate::service::exec::exec_handle::{ExecHandle, ExitStatus};
 use boxlite_shared::ExecOutput;
 use std::os::unix::io::AsRawFd;
 use std::sync::Arc;
@@ -29,6 +29,8 @@ struct Inner {
     output_tasks: Vec<JoinHandle<()>>,
     /// Set once the execution timeout watcher has signaled this process.
     timed_out: bool,
+    /// Cached process exit status once a waiter or timeout watcher has reaped it.
+    exit_status: Option<ExitStatus>,
     /// Optional init health checker for the container this exec runs in.
     /// Used to detect container init death when exec gets SIGKILL.
     init_health: Option<Arc<Mutex<dyn InitHealthCheck>>>,
@@ -50,6 +52,7 @@ impl ExecutionState {
             handle: Some(handle),
             output_tasks: Vec::new(),
             timed_out: false,
+            exit_status: None,
             init_health: None,
         };
 
@@ -70,6 +73,7 @@ impl ExecutionState {
             handle: Some(handle),
             output_tasks: Vec::new(),
             timed_out: false,
+            exit_status: None,
             init_health: Some(init_health),
         };
 
@@ -156,11 +160,12 @@ impl ExecutionState {
     /// Routes to the correct wait mechanism based on executor type:
     /// - Container processes (init_health.is_some()) → zygote IPC polling
     /// - Guest processes (init_health.is_none()) → direct waitpid
-    pub async fn wait_process(
-        &self,
-    ) -> Result<crate::service::exec::exec_handle::ExitStatus, Status> {
+    pub async fn wait_process(&self) -> Result<ExitStatus, Status> {
         let (pid, is_container) = {
             let inner = self.inner.lock().await;
+            if let Some(status) = inner.exit_status {
+                return Ok(status);
+            }
             let pid = inner
                 .handle
                 .as_ref()
@@ -169,11 +174,26 @@ impl ExecutionState {
             (pid, inner.init_health.is_some())
         };
 
-        if is_container {
+        let status_result = if is_container {
             Self::wait_via_zygote(pid).await
         } else {
             Self::wait_direct(pid).await
-        }
+        };
+
+        let status = match status_result {
+            Ok(status) => status,
+            Err(err) => {
+                let inner = self.inner.lock().await;
+                if let Some(status) = inner.exit_status {
+                    return Ok(status);
+                }
+                return Err(err);
+            }
+        };
+
+        let mut inner = self.inner.lock().await;
+        inner.exit_status.get_or_insert(status);
+        Ok(status)
     }
 
     pub async fn was_timed_out(&self) -> bool {
@@ -186,9 +206,7 @@ impl ExecutionState {
     /// Container processes are children of the zygote (created by clone3).
     /// Uses WNOHANG to avoid holding the zygote Mutex for the process lifetime.
     /// Retries every 10ms until the process exits.
-    async fn wait_via_zygote(
-        pid: nix::unistd::Pid,
-    ) -> Result<crate::service::exec::exec_handle::ExitStatus, Status> {
+    async fn wait_via_zygote(pid: nix::unistd::Pid) -> Result<ExitStatus, Status> {
         use crate::container::zygote;
         use crate::service::exec::exec_handle::ExitStatus;
 
@@ -224,10 +242,7 @@ impl ExecutionState {
     /// Guest processes are spawned by std::process::Command and are direct
     /// children of this process. Blocking waitpid is fine here since it
     /// doesn't hold any shared mutex.
-    async fn wait_direct(
-        pid: nix::unistd::Pid,
-    ) -> Result<crate::service::exec::exec_handle::ExitStatus, Status> {
-        use crate::service::exec::exec_handle::ExitStatus;
+    async fn wait_direct(pid: nix::unistd::Pid) -> Result<ExitStatus, Status> {
         use nix::sys::wait::{waitpid, WaitStatus};
 
         #[allow(clippy::result_large_err)] // Status is the standard error type in this module
@@ -341,7 +356,17 @@ impl ExecutionState {
     pub async fn kill_for_timeout(&self, signal: nix::sys::signal::Signal) -> bool {
         let mut inner = self.inner.lock().await;
 
+        if inner.exit_status.is_some() {
+            return false;
+        }
+
+        let is_container = inner.init_health.is_some();
         if let Some(ref handle) = inner.handle {
+            if let Some(status) = Self::try_wait_exited(handle.pid(), is_container) {
+                inner.exit_status = Some(status);
+                return false;
+            }
+
             let sent = handle.kill(signal).is_ok();
             if sent {
                 inner.timed_out = true;
@@ -349,6 +374,54 @@ impl ExecutionState {
             sent
         } else {
             false
+        }
+    }
+
+    fn try_wait_exited(pid: nix::unistd::Pid, is_container: bool) -> Option<ExitStatus> {
+        if is_container {
+            let result = crate::container::zygote::ZYGOTE
+                .get()
+                .expect("zygote not started")
+                .wait(pid)
+                .ok()?;
+            return Self::zygote_wait_result_to_exit_status(result);
+        }
+
+        Self::try_wait_direct(pid)
+    }
+
+    fn try_wait_direct(pid: nix::unistd::Pid) -> Option<ExitStatus> {
+        use nix::sys::wait::{waitpid, WaitPidFlag, WaitStatus};
+
+        match waitpid(pid, Some(WaitPidFlag::WNOHANG)) {
+            Ok(WaitStatus::StillAlive) => None,
+            Ok(WaitStatus::Exited(_, code)) => Some(ExitStatus::Code(code)),
+            Ok(WaitStatus::Signaled(_, signal, _)) => Some(ExitStatus::Signal(signal)),
+            Ok(other) => {
+                tracing::warn!(pid = pid.as_raw(), status = ?other, "unexpected timeout pre-wait status");
+                None
+            }
+            Err(e) => {
+                tracing::warn!(pid = pid.as_raw(), error = %e, "timeout pre-wait failed");
+                None
+            }
+        }
+    }
+
+    fn zygote_wait_result_to_exit_status(
+        result: crate::container::zygote::WaitResult,
+    ) -> Option<ExitStatus> {
+        match result {
+            crate::container::zygote::WaitResult::StillAlive => None,
+            crate::container::zygote::WaitResult::Exited { code } => Some(ExitStatus::Code(code)),
+            crate::container::zygote::WaitResult::Signaled { signal } => Some(ExitStatus::Signal(
+                nix::sys::signal::Signal::try_from(signal)
+                    .unwrap_or(nix::sys::signal::Signal::SIGKILL),
+            )),
+            crate::container::zygote::WaitResult::Failed { error } => {
+                tracing::warn!(error = %error, "timeout zygote pre-wait failed");
+                None
+            }
         }
     }
 
