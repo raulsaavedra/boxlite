@@ -142,18 +142,28 @@ impl BoxImpl {
                 }
             };
 
-            // Record that this clone depends on the shared base disk.
+            // A clone is usable only after its storage root participates in
+            // reachability tracking. Otherwise GC could remove its backing
+            // layer while the clone still exists.
             if let Err(e) = rt
                 .base_disk_mgr
                 .store()
                 .add_ref(&layer.id, litebox.id().as_ref())
             {
-                tracing::warn!(
+                tracing::error!(
                     clone_id = %litebox.id(),
                     base_disk_id = %layer.id,
                     error = %e,
-                    "Failed to record base disk ref for clone"
+                    "Failed to record clone base dependency"
                 );
+                if let Err(cleanup_error) = rt.remove_box(litebox.id(), true) {
+                    tracing::warn!(
+                        clone_id = %litebox.id(),
+                        error = %cleanup_error,
+                        "Failed to remove clone after dependency registration failed"
+                    );
+                }
+                return Err(e);
             }
 
             clones.push(litebox);

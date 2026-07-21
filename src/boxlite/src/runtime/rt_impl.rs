@@ -859,18 +859,6 @@ impl RuntimeImpl {
                 }
             }
 
-            // Check if other boxes depend on this box's disks (COW backing references).
-            if !force {
-                let dependents = find_boxes_depending_on(self, id.as_ref())?;
-                if !dependents.is_empty() {
-                    return Err(BoxliteError::InvalidState(format!(
-                        "Cannot remove box: boxes [{}] have clone dependencies on it. \
-                         Remove those first or use force=true.",
-                        dependents.join(", ")
-                    )));
-                }
-            }
-
             // Remove from BoxManager (database-first)
             self.box_manager.remove_box(id)?;
 
@@ -1508,28 +1496,6 @@ impl RuntimeImpl {
             .write()
             .map_err(|e| BoxliteError::Internal(format!("Coordination lock poisoned: {}", e)))
     }
-}
-
-/// Find boxes that depend on bases created from this box.
-///
-/// Uses the `base_disk_ref` table: looks up bases where `source_box_id` matches,
-/// then finds other boxes that reference those bases.
-///
-/// Used to prevent removing a box that other boxes depend on (COW clones).
-fn find_boxes_depending_on(runtime: &RuntimeImpl, box_id: &str) -> BoxliteResult<Vec<String>> {
-    use std::collections::HashSet;
-
-    let bases = runtime.base_disk_mgr.store().list_by_box(box_id, None)?;
-
-    let mut dependents = HashSet::new();
-    for base in &bases {
-        for dep_box_id in runtime.base_disk_mgr.store().dependent_boxes(base.id())? {
-            if dep_box_id != box_id {
-                dependents.insert(dep_box_id);
-            }
-        }
-    }
-    Ok(dependents.into_iter().collect())
 }
 
 /// Reject qcow2 disks that contain backing file references.
@@ -2662,45 +2628,39 @@ mod tests {
     }
 
     // ====================================================================
-    // Remove box clone dependency guard (Fix #7)
+    // Remove box with shared clone storage
     // ====================================================================
 
     #[test]
-    fn test_remove_box_blocked_by_clone_dependency() {
+    fn test_remove_box_preserves_base_used_by_clone() {
         let (runtime, _dir) = create_test_runtime();
 
-        // Create box A with a disk.
         let config_a = test_box_config_in_layout(false, &runtime);
         let state_a = BoxState::new();
         let disks_a = config_a.box_home.join("disks");
         std::fs::create_dir_all(&disks_a).unwrap();
-
-        // Create a standalone qcow2 for box A.
+        let base_id = crate::BaseDiskID::parse("testB001").unwrap();
+        let base_file = runtime.layout.bases_dir().join("testB001.qcow2");
+        crate::disk::qcow2::write_test_qcow2(&base_file, None);
         let disk_a = disks_a.join("disk.qcow2");
-        crate::disk::qcow2::write_test_qcow2(&disk_a, None);
-
+        crate::disk::qcow2::write_test_qcow2(&disk_a, Some(base_file.to_string_lossy().as_ref()));
         runtime.box_manager.add_box(&config_a, &state_a).unwrap();
 
-        // Create box B.
         let config_b = test_box_config_in_layout(false, &runtime);
         let state_b = BoxState::new();
         let disks_b = config_b.box_home.join("disks");
         std::fs::create_dir_all(&disks_b).unwrap();
-
         let disk_b = disks_b.join("disk.qcow2");
-        crate::disk::qcow2::write_test_qcow2(&disk_b, None);
-
+        crate::disk::qcow2::write_test_qcow2(&disk_b, Some(base_file.to_string_lossy().as_ref()));
         runtime.box_manager.add_box(&config_b, &state_b).unwrap();
 
-        // Simulate a clone dependency: create a base_disk record from A,
-        // then add a ref from B to that base (B is a clone of A).
         let base_disk = crate::disk::BaseDisk {
-            id: crate::BaseDiskID::parse("testB001").unwrap(),
+            id: base_id.clone(),
             source_box_id: config_a.id.to_string(),
             name: None,
             kind: crate::disk::BaseDiskKind::CloneBase,
             disk_info: crate::disk::DiskInfo {
-                base_path: disk_a.to_string_lossy().to_string(),
+                base_path: base_file.to_string_lossy().to_string(),
                 container_disk_bytes: 0,
                 size_bytes: 0,
             },
@@ -2710,21 +2670,26 @@ mod tests {
         runtime
             .base_disk_mgr
             .store()
-            .add_ref(
-                &crate::BaseDiskID::parse("testB001").unwrap(),
-                config_b.id.as_ref(),
-            )
+            .add_ref(&base_id, config_a.id.as_ref())
+            .unwrap();
+        runtime
+            .base_disk_mgr
+            .store()
+            .add_ref(&base_id, config_b.id.as_ref())
             .unwrap();
 
-        // Try to remove box A (non-force) — should fail.
         let result = runtime.remove_box(&config_a.id, false);
-        assert!(result.is_err());
-        let msg = format!("{}", result.unwrap_err());
+        assert!(result.is_ok());
+        assert!(base_file.exists(), "clone base must survive its source box");
+        assert!(disk_b.exists(), "clone disk must survive its source box");
+        assert!(crate::disk::is_backing_dependency(&base_file, &disk_b));
+
+        let result = runtime.remove_box(&config_b.id, false);
+        assert!(result.is_ok());
         assert!(
-            msg.contains("clone dependencies"),
-            "Expected dependency error, got: {msg}"
+            !base_file.exists(),
+            "clone base should be collected after its final box"
         );
-        assert!(msg.contains(&config_b.id.to_string()));
     }
 
     #[test]
@@ -2753,56 +2718,6 @@ mod tests {
             std::fs::symlink_metadata(&binding_dir).is_err(),
             "remove_box must unlink the socket binding symlink"
         );
-    }
-
-    #[test]
-    fn test_remove_box_with_force_ignores_dependents() {
-        let (runtime, _dir) = create_test_runtime();
-
-        // Create box A.
-        let config_a = test_box_config_in_layout(false, &runtime);
-        let state_a = BoxState::new();
-        let disks_a = config_a.box_home.join("disks");
-        std::fs::create_dir_all(&disks_a).unwrap();
-        let disk_a = disks_a.join("disk.qcow2");
-        crate::disk::qcow2::write_test_qcow2(&disk_a, None);
-        runtime.box_manager.add_box(&config_a, &state_a).unwrap();
-
-        // Create box B.
-        let config_b = test_box_config_in_layout(false, &runtime);
-        let state_b = BoxState::new();
-        let disks_b = config_b.box_home.join("disks");
-        std::fs::create_dir_all(&disks_b).unwrap();
-        let disk_b = disks_b.join("disk.qcow2");
-        crate::disk::qcow2::write_test_qcow2(&disk_b, None);
-        runtime.box_manager.add_box(&config_b, &state_b).unwrap();
-
-        // Simulate clone dependency via DB refs (B depends on base from A).
-        let base_disk = crate::disk::BaseDisk {
-            id: crate::BaseDiskID::parse("testB002").unwrap(),
-            source_box_id: config_a.id.to_string(),
-            name: None,
-            kind: crate::disk::BaseDiskKind::CloneBase,
-            disk_info: crate::disk::DiskInfo {
-                base_path: disk_a.to_string_lossy().to_string(),
-                container_disk_bytes: 0,
-                size_bytes: 0,
-            },
-            created_at: 0,
-        };
-        runtime.base_disk_mgr.store().insert(&base_disk).unwrap();
-        runtime
-            .base_disk_mgr
-            .store()
-            .add_ref(
-                &crate::BaseDiskID::parse("testB002").unwrap(),
-                config_b.id.as_ref(),
-            )
-            .unwrap();
-
-        // Force remove should succeed despite dependency.
-        let result = runtime.remove_box(&config_a.id, true);
-        assert!(result.is_ok());
     }
 
     // ====================================================================

@@ -9,12 +9,12 @@
 //! All backing files live as flat files in `bases/` with Base62 8-char IDs:
 //! - `bases/{base_disk_id}.qcow2` — clone base container disk
 //!
-//! # DB-Based Ref Tracking
+//! # Reachability
 //!
-//! Box→base dependencies are tracked in the `base_disk_ref` table.
-//! `try_gc_base()` queries the DB to determine if a clone base has any
-//! dependents. If none exist, the base is deleted and GC cascades to the
-//! parent base disk.
+//! A clone base stays alive while either a box references it directly or
+//! another base reaches it through its QCOW2 backing chain. Garbage collection
+//! deletes a base only after both forms of reachability disappear, then repeats
+//! the same check for its parent.
 
 use std::path::{Path, PathBuf};
 
@@ -69,8 +69,8 @@ use crate::disk::constants::filenames as disk_filenames;
 /// All base disks are flat files under `bases_dir/` named by `BaseDiskID`.
 /// Clone operations use `create_base_disk()` for the rename-and-COW operation.
 ///
-/// Cleanup uses DB-based ref tracking: `try_gc_base()` queries the
-/// `base_disk_ref` table to check for dependents before deleting.
+/// Cleanup combines the box references stored in `base_disk_ref` with the
+/// backing chains encoded in the QCOW2 base files.
 #[derive(Clone)]
 pub(crate) struct BaseDiskManager {
     bases_dir: PathBuf,
@@ -142,8 +142,9 @@ impl BaseDiskManager {
 
     /// Attempt to garbage-collect a clone base by ID and cascade to parent.
     ///
-    /// Queries the `base_disk_ref` table for dependents. If none exist,
-    /// deletes the base (DB record + file) and cascades to the parent base.
+    /// A base can be collected after no box references it and no other base
+    /// uses it in its backing chain. Deleting a child then rechecks its parent,
+    /// allowing an unreachable branch to be collected from the leaves upward.
     pub(crate) fn try_gc_base(&self, base_disk_id: &BaseDiskID) {
         let record = match self.store.find_by_id(base_disk_id) {
             Ok(Some(r)) => r,
@@ -155,13 +156,18 @@ impl BaseDiskManager {
             return;
         }
 
-        // DB query for dependents — if any exist, keep the base
+        // Boxes and newer base layers are independent roots of reachability.
         if self.store.has_dependents(base_disk_id).unwrap_or(true) {
             return;
         }
 
-        // Read parent BEFORE deleting file (we need the qcow2 header)
         let base_file = record.disk_info().to_path_buf();
+        if self.has_base_dependent(&base_file) {
+            return;
+        }
+
+        // Read parent before deleting the file because the QCOW2 header owns
+        // the only authoritative link to the preceding layer.
         let parent = self.find_parent_base(&base_file);
 
         // Delete DB record and file
@@ -180,6 +186,51 @@ impl BaseDiskManager {
         {
             self.try_gc_base(parent_record.id());
         }
+    }
+
+    /// Return whether another managed base reaches `target` through its QCOW2
+    /// backing chain. Filesystem inspection is authoritative here because that
+    /// chain is what the hypervisor follows when it reads the virtual disk.
+    /// Directory read failures preserve the target rather than risk collecting
+    /// storage whose reachability could not be established.
+    fn has_base_dependent(&self, target: &Path) -> bool {
+        let entries = match std::fs::read_dir(&self.bases_dir) {
+            Ok(entries) => entries,
+            Err(error) => {
+                tracing::warn!(
+                    bases_dir = %self.bases_dir.display(),
+                    %error,
+                    "Cannot inspect clone base dependencies; preserving base"
+                );
+                return true;
+            }
+        };
+
+        for entry in entries {
+            let path = match entry {
+                Ok(entry) => entry.path(),
+                Err(error) => {
+                    tracing::warn!(
+                        bases_dir = %self.bases_dir.display(),
+                        %error,
+                        "Cannot inspect a clone base dependency; preserving base"
+                    );
+                    return true;
+                }
+            };
+            if path == target
+                || path
+                    .extension()
+                    .is_none_or(|extension| extension != "qcow2")
+            {
+                continue;
+            }
+            if super::is_backing_dependency(target, &path) {
+                return true;
+            }
+        }
+
+        false
     }
 
     /// Walk the qcow2 backing chain to find the first parent that lives in bases_dir.
@@ -516,6 +567,61 @@ mod tests {
             "base-1 should cascade-delete"
         );
         assert!(!base1_file.exists(), "base-1 file should be removed");
+    }
+
+    #[test]
+    fn test_try_gc_base_preserves_parent_reached_by_another_base() {
+        let (_dir, mgr) = setup();
+
+        let parent_file = mgr.bases_dir.join("parent01.qcow2");
+        write_qcow2_with_backing(&parent_file, None);
+        let parent = BaseDisk {
+            id: base_id("parent01"),
+            source_box_id: "parent-box".to_string(),
+            name: None,
+            kind: BaseDiskKind::CloneBase,
+            disk_info: DiskInfo {
+                base_path: parent_file.to_string_lossy().to_string(),
+                container_disk_bytes: 0,
+                size_bytes: 0,
+            },
+            created_at: 0,
+        };
+        mgr.store().insert(&parent).unwrap();
+
+        let child_file = mgr.bases_dir.join("child001.qcow2");
+        write_qcow2_with_backing(&child_file, Some(&parent_file.to_string_lossy()));
+        let child = BaseDisk {
+            id: base_id("child001"),
+            source_box_id: "child-box".to_string(),
+            name: None,
+            kind: BaseDiskKind::CloneBase,
+            disk_info: DiskInfo {
+                base_path: child_file.to_string_lossy().to_string(),
+                container_disk_bytes: 0,
+                size_bytes: 0,
+            },
+            created_at: 0,
+        };
+        mgr.store().insert(&child).unwrap();
+        mgr.store().add_ref(&child.id, "grandchild-box").unwrap();
+
+        // The parent has no direct box reference, but deleting it would break
+        // the child base and every box rooted in that child.
+        mgr.try_gc_base(&parent.id);
+
+        assert!(parent_file.exists());
+        assert!(mgr.store().find_by_id(&parent.id).unwrap().is_some());
+
+        mgr.store()
+            .remove_all_refs_for_box("grandchild-box")
+            .unwrap();
+        mgr.try_gc_base(&child.id);
+
+        assert!(!child_file.exists());
+        assert!(!parent_file.exists());
+        assert!(mgr.store().find_by_id(&child.id).unwrap().is_none());
+        assert!(mgr.store().find_by_id(&parent.id).unwrap().is_none());
     }
 
     #[test]

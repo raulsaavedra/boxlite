@@ -279,6 +279,7 @@ impl BaseDiskStore {
     }
 
     /// List all box IDs that depend on `base_disk_id`.
+    #[allow(dead_code)] // used in base disk reference tests
     pub(crate) fn dependent_boxes(&self, base_disk_id: &BaseDiskID) -> BoxliteResult<Vec<String>> {
         let conn = self.db.conn();
         let mut stmt =
