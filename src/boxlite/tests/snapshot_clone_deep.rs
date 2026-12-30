@@ -19,6 +19,8 @@ mod common;
 use boxlite::runtime::options::{BoxliteOptions, CloneOptions, ExportOptions};
 use boxlite::runtime::types::BoxStatus;
 use boxlite::{BoxCommand, BoxliteRuntime, LiteBox, SnapshotOptions};
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
 use tempfile::TempDir;
 use tokio_stream::StreamExt;
 
@@ -93,6 +95,19 @@ async fn write_and_verify(handle: &LiteBox, path: &str, content: &str) {
     write_file(handle, path, content).await;
     let read = read_file(handle, path).await;
     assert_eq!(read, content, "write_and_verify({path}): mismatch");
+}
+
+fn container_disk(home: &Path, handle: &LiteBox) -> PathBuf {
+    home.join("boxes")
+        .join(handle.id().to_string())
+        .join("disks/disk.qcow2")
+}
+
+fn backing_file(disk: &Path) -> PathBuf {
+    let bytes = std::fs::read(disk).unwrap();
+    let offset = u64::from_be_bytes(bytes[8..16].try_into().unwrap()) as usize;
+    let length = u32::from_be_bytes(bytes[16..20].try_into().unwrap()) as usize;
+    PathBuf::from(std::str::from_utf8(&bytes[offset..offset + length]).unwrap())
 }
 
 /// Stop box, get fresh handle (required after stop() invalidates handle).
@@ -1224,6 +1239,142 @@ async fn test_clone_write_isolation_from_source() {
 
     source.stop().await.unwrap();
     cloned.stop().await.unwrap();
+
+    let _ = runtime.shutdown(Some(common::TEST_SHUTDOWN_TIMEOUT)).await;
+}
+
+#[tokio::test]
+async fn test_clone_of_running_box_is_isolated_from_later_source_writes() {
+    let home = boxlite_test_utils::home::PerTestBoxHome::new();
+    let runtime = BoxliteRuntime::new(BoxliteOptions {
+        home_dir: home.path.clone(),
+        image_registries: common::test_registries(),
+    })
+    .expect("create runtime");
+
+    let source = create_running_box(&runtime, "live-src").await;
+    write_file(&source, "/root/shared.txt", "before-clone").await;
+    let source_disk = container_disk(&home.path, &source);
+    let source_inode = std::fs::metadata(&source_disk).unwrap().ino();
+
+    let cloned = source
+        .clone_box(CloneOptions::default(), Some("live-clone".to_string()))
+        .await
+        .unwrap();
+    let base = backing_file(&container_disk(&home.path, &cloned));
+    let base_at_clone = std::fs::read(&base).unwrap();
+    assert_eq!(std::fs::metadata(&source_disk).unwrap().ino(), source_inode);
+
+    let fill = "dd if=/dev/urandom of=/root/later.bin bs=1M count=16 && sync";
+    exec_stdout(&source, BoxCommand::new("sh").args(["-c", fill])).await;
+    write_file(&source, "/root/shared.txt", "after-clone").await;
+    exec_stdout(&source, BoxCommand::new("sync")).await;
+    assert!(
+        std::fs::read(&base).unwrap() == base_at_clone,
+        "the clone's base must not change while its source keeps writing"
+    );
+
+    cloned.start().await.unwrap();
+    assert_eq!(read_file(&cloned, "/root/shared.txt").await, "before-clone");
+    write_file(&cloned, "/root/clone-only.txt", "from-clone").await;
+
+    let source = stop_and_refresh(&runtime, source, "live-src").await;
+    let cloned = stop_and_refresh(&runtime, cloned, "live-clone").await;
+    source.start().await.unwrap();
+    cloned.start().await.unwrap();
+
+    let list = || BoxCommand::new("ls").args(["/root"]);
+    assert_eq!(read_file(&source, "/root/shared.txt").await, "after-clone");
+    let source_files = exec_stdout(&source, list()).await;
+    assert!(source_files.contains("later.bin") && !source_files.contains("clone-only.txt"));
+    assert_eq!(read_file(&cloned, "/root/shared.txt").await, "before-clone");
+    assert_eq!(
+        read_file(&cloned, "/root/clone-only.txt").await,
+        "from-clone"
+    );
+    let clone_files = exec_stdout(&cloned, list()).await;
+    assert!(!clone_files.contains("later.bin"));
+
+    source.stop().await.unwrap();
+    cloned.stop().await.unwrap();
+    runtime.remove("live-clone", true).await.unwrap();
+    assert!(!base.exists(), "the base must go with its only dependent");
+
+    let _ = runtime.shutdown(Some(common::TEST_SHUTDOWN_TIMEOUT)).await;
+}
+
+#[tokio::test]
+async fn test_snapshot_of_running_box_excludes_later_writes() {
+    let home = boxlite_test_utils::home::PerTestBoxHome::new();
+    let runtime = BoxliteRuntime::new(BoxliteOptions {
+        home_dir: home.path.clone(),
+        image_registries: common::test_registries(),
+    })
+    .expect("create runtime");
+
+    let source = create_running_box(&runtime, "live-snap").await;
+    write_file(&source, "/root/shared.txt", "before-snapshot").await;
+    source
+        .snapshots()
+        .create(SnapshotOptions::default(), "point")
+        .await
+        .unwrap();
+    write_file(&source, "/root/shared.txt", "after-snapshot").await;
+    write_file(&source, "/root/later.txt", "later").await;
+
+    let source = stop_and_refresh(&runtime, source, "live-snap").await;
+    source.start().await.unwrap();
+    assert_eq!(
+        read_file(&source, "/root/shared.txt").await,
+        "after-snapshot"
+    );
+
+    let source = stop_and_refresh(&runtime, source, "live-snap").await;
+    source.snapshots().restore("point").await.unwrap();
+    source.start().await.unwrap();
+    assert_eq!(
+        read_file(&source, "/root/shared.txt").await,
+        "before-snapshot"
+    );
+    let files = exec_stdout(&source, BoxCommand::new("ls").args(["/root"])).await;
+    assert!(!files.contains("later.txt"));
+
+    source.stop().await.unwrap();
+    let _ = runtime.shutdown(Some(common::TEST_SHUTDOWN_TIMEOUT)).await;
+}
+
+#[tokio::test]
+async fn test_repeated_clones_of_an_idle_box_share_one_base() {
+    let home = boxlite_test_utils::home::PerTestBoxHome::new();
+    let runtime = BoxliteRuntime::new(BoxliteOptions {
+        home_dir: home.path.clone(),
+        image_registries: common::test_registries(),
+    })
+    .expect("create runtime");
+
+    let source = create_running_box(&runtime, "idle-src").await;
+    write_file(&source, "/root/marker.txt", "marker").await;
+    let source = stop_and_refresh(&runtime, source, "idle-src").await;
+
+    let mut clones = Vec::new();
+    for index in 0..10 {
+        let name = format!("idle-clone-{index}");
+        clones.push(
+            source
+                .clone_box(CloneOptions::default(), Some(name))
+                .await
+                .unwrap(),
+        );
+    }
+    let base = backing_file(&container_disk(&home.path, &source));
+    for cloned in &clones {
+        assert_eq!(backing_file(&container_disk(&home.path, cloned)), base);
+    }
+
+    let last = clones.pop().unwrap();
+    last.start().await.unwrap();
+    assert_eq!(read_file(&last, "/root/marker.txt").await, "marker");
+    last.stop().await.unwrap();
 
     let _ = runtime.shutdown(Some(common::TEST_SHUTDOWN_TIMEOUT)).await;
 }

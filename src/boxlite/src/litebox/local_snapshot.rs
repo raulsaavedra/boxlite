@@ -43,7 +43,7 @@ impl LocalSnapshotBackend {
             )));
         }
 
-        // Write crash-recovery marker before moving disks (point of no return).
+        // Write crash-recovery marker before forking disks (point of no return).
         let box_home = &self.inner.config.box_home;
         let disks_dir = box_home.join("disks");
         let container_disk = disks_dir.join(disk_filenames::CONTAINER_DISK);
@@ -58,9 +58,10 @@ impl LocalSnapshotBackend {
         })?;
 
         // Quiesce VM for point-in-time snapshot consistency.
+        let vm = self.inner.source_vm();
         let result = self
             .inner
-            .with_quiesce_async(async { snap_mgr.create(box_home, name, box_id) })
+            .with_quiesce_async(async { snap_mgr.create(box_home, name, box_id, vm) })
             .await;
 
         // Remove marker on success.

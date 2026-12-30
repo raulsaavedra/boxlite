@@ -19,7 +19,7 @@ use boxlite_shared::errors::{BoxliteError, BoxliteResult};
 use super::config::BoxConfig;
 use super::exec::{BoxCommand, ExecStderr, ExecStdin, ExecStdout, Execution};
 use super::state::BoxState;
-use crate::disk::Disk;
+use crate::disk::{Disk, SourceVm};
 use crate::event_listener::EventListener;
 #[cfg(target_os = "linux")]
 use crate::fs::BindMountHandle;
@@ -906,6 +906,19 @@ impl BoxImpl {
 // ============================================================================
 
 impl BoxImpl {
+    /// Report whether a VM may hold this box's disk open.
+    ///
+    /// Call before [`Self::with_quiesce_async`], which changes the status. Any
+    /// status that does not rule out a VM counts as live.
+    pub(crate) fn source_vm(&self) -> SourceVm {
+        let status = self.state.read().status;
+        if status.is_stopped() || status.is_configured() {
+            SourceVm::Stopped
+        } else {
+            SourceVm::Live
+        }
+    }
+
     /// Execute a future with the VM quiesced for point-in-time consistency.
     ///
     /// Follows the QEMU+libvirt quiesce protocol:

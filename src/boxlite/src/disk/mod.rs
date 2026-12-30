@@ -5,7 +5,7 @@
 //! - `DiskFormat` - Disk format types (Ext4, Qcow2)
 //! - `create_ext4_from_dir` - Create ext4 filesystem from directory
 //! - `Qcow2Helper` - QCOW2 copy-on-write disk creation
-//! - `fork_qcow2` - Atomic fork: rename + COW child creation
+//! - `fork_qcow2` - Point-in-time fork of a box's disk
 
 use std::path::{Path, PathBuf};
 
@@ -194,16 +194,59 @@ impl From<&Disk> for DiskInfo {
     }
 }
 
-/// Fork a qcow2 disk: move original to a new location, create COW child at the original path.
+/// Whether a VM holds the source disk open during a fork.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SourceVm {
+    /// No VM has the disk open, so its file can move.
+    Stopped,
+    /// A VM has the disk open and resumes writing to that file after the fork.
+    Live,
+}
+
+/// Fork a qcow2 disk: produce an immutable point-in-time disk at `dest`.
 ///
-/// This is the atomic "make immutable base + keep running" operation:
-/// 1. Read qcow2 virtual size from `source`
-/// 2. Rename `source` → `dest` (makes it immutable)
-/// 3. Create COW child at `source` path (so the original path stays usable)
-/// 4. Measure on-disk size of the file at `dest`
+/// - [`SourceVm::Stopped`]: `source` moves to `dest` and an empty COW child
+///   takes its place, so both sides share one layer.
+/// - [`SourceVm::Live`]: `dest` is a copy and `source` stays untouched. A VM
+///   writes through the file it opened, so moving that file would let the VM
+///   keep changing the fork. The caller must have quiesced the VM. The copy
+///   shares blocks with the original on filesystems with reflinks, such as APFS.
 ///
 /// Returns a persistent `Disk` at `dest` carrying size metadata.
-pub(crate) fn fork_qcow2(source: &Path, dest: &Path) -> BoxliteResult<Disk> {
+pub(crate) fn fork_qcow2(source: &Path, dest: &Path, vm: SourceVm) -> BoxliteResult<Disk> {
+    match vm {
+        SourceVm::Stopped => move_and_overlay_qcow2(source, dest),
+        SourceVm::Live => copy_qcow2(source, dest),
+    }
+}
+
+fn copy_qcow2(source: &Path, dest: &Path) -> BoxliteResult<Disk> {
+    let virtual_size = Qcow2Helper::qcow2_virtual_size(source)?;
+
+    let copied = std::fs::copy(source, dest).and_then(|bytes| {
+        std::fs::File::open(dest)?.sync_all()?;
+        Ok(bytes)
+    });
+    let on_disk_size = copied.map_err(|e| {
+        let _ = std::fs::remove_file(dest);
+        BoxliteError::Storage(format!(
+            "Failed to copy disk {} to {}: {}",
+            source.display(),
+            dest.display(),
+            e
+        ))
+    })?;
+
+    Ok(Disk::with_sizes(
+        dest.to_path_buf(),
+        DiskFormat::Qcow2,
+        true,
+        virtual_size,
+        on_disk_size,
+    ))
+}
+
+fn move_and_overlay_qcow2(source: &Path, dest: &Path) -> BoxliteResult<Disk> {
     // Read virtual size BEFORE moving (file won't exist at old path after rename)
     let virtual_size = Qcow2Helper::qcow2_virtual_size(source)?;
 

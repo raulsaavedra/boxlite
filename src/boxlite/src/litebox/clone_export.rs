@@ -6,9 +6,9 @@ use std::time::Instant;
 use boxlite_shared::errors::{BoxliteError, BoxliteResult};
 
 use super::box_impl::BoxImpl;
-use crate::disk::BaseDiskKind;
 use crate::disk::constants::filenames as disk_filenames;
 use crate::disk::{BackingFormat, Qcow2Helper};
+use crate::disk::{BaseDisk, BaseDiskKind, SourceVm};
 use crate::runtime::types::BoxStatus;
 
 // ============================================================================
@@ -33,8 +33,8 @@ impl BoxImpl {
     /// Batch clone: create N clones sharing a single base disk layer.
     ///
     /// Three-phase flow (snapshot-as-base):
-    ///   A. Inside quiesce bracket (VM paused): create disk layer (rename + COW child).
-    ///      A stopped source with no writes since its last clone reuses that layer.
+    ///   A. Inside quiesce bracket (VM paused): fork the source disk into a base.
+    ///      A stopped source with no writes since its last clone reuses that base.
     ///   B. Outside quiesce bracket (VM resumed): create N thin overlay headers.
     ///   C. Provision each clone and increment layer ref count.
     pub(crate) async fn clone_boxes(
@@ -70,18 +70,15 @@ impl BoxImpl {
         }
 
         // Phase A: Create shared base layer inside quiesce bracket (VM paused).
-        // This is the same operation as snapshot creation: rename + COW child.
+        // This is the same operation as snapshot creation.
         let source_box_id = self.id().to_string();
         let layer = {
             let src_disks = src_disks.clone();
             let source_box_id = source_box_id.clone();
-            let source_has_no_vm = {
-                let status = self.state.read().status;
-                status.is_stopped() || status.is_configured()
-            };
+            let vm = self.source_vm();
 
             self.with_quiesce_async(async {
-                if source_has_no_vm
+                if vm == SourceVm::Stopped
                     && let Some(base) = rt.base_disk_mgr.unmodified_clone_base(&src_disks)?
                 {
                     return Ok(base);
@@ -91,10 +88,36 @@ impl BoxImpl {
                     BaseDiskKind::CloneBase,
                     None,
                     &source_box_id,
+                    vm,
                 )
             })
             .await?
         };
+
+        let clones = self.provision_clones(&layer, count, names).await;
+        if clones.is_err() {
+            rt.base_disk_mgr.try_gc_base(&layer.id);
+        }
+        let clones = clones?;
+
+        tracing::info!(
+            source_id = %self.id(),
+            base_disk_id = %layer.id,
+            count = clones.len(),
+            elapsed_ms = t0.elapsed().as_millis() as u64,
+            "Batch cloned boxes (shared base disk)"
+        );
+
+        Ok(clones)
+    }
+
+    async fn provision_clones(
+        &self,
+        layer: &BaseDisk,
+        count: usize,
+        names: Vec<String>,
+    ) -> BoxliteResult<Vec<crate::LiteBox>> {
+        let rt = Arc::clone(&self.runtime);
 
         // base_path is a flat file (e.g., bases/{nanoid}.qcow2)
         let shared_container = layer.disk_info.to_path_buf();
@@ -178,14 +201,6 @@ impl BoxImpl {
 
             clones.push(litebox);
         }
-
-        tracing::info!(
-            source_id = %self.id(),
-            base_disk_id = %layer.id,
-            count = clones.len(),
-            elapsed_ms = t0.elapsed().as_millis() as u64,
-            "Batch cloned boxes (shared base disk)"
-        );
 
         Ok(clones)
     }

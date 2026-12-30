@@ -21,7 +21,7 @@ use std::path::{Path, PathBuf};
 use boxlite_shared::errors::BoxliteResult;
 use serde::{Deserialize, Serialize};
 
-use super::Qcow2Helper;
+use super::{Qcow2Helper, SourceVm};
 use crate::db::base_disk::BaseDiskStore;
 use crate::runtime::id::{BaseDiskID, BaseDiskIDMint};
 
@@ -68,7 +68,7 @@ use crate::disk::constants::filenames as disk_filenames;
 /// Manages the lifecycle of clone base disks.
 ///
 /// All base disks are flat files under `bases_dir/` named by `BaseDiskID`.
-/// Clone operations use `create_base_disk()` for the rename-and-COW operation.
+/// Clone operations use `create_base_disk()` to fork the source box's disk.
 ///
 /// Cleanup combines the box references stored in `base_disk_ref` with the
 /// backing chains encoded in the QCOW2 base files.
@@ -99,11 +99,12 @@ impl BaseDiskManager {
         &self.bases_dir
     }
 
-    /// Core operation: create a base disk from a box's live container disk.
+    /// Core operation: create a base disk from a box's container disk.
     ///
-    /// 1. Move container disk → `bases/{base_disk_id}.qcow2` (makes it immutable)
-    /// 2. Create COW child at original path (so the source box keeps running)
-    /// 3. Insert DB record (with JSON blob)
+    /// 1. Fork the container disk into `bases/{base_disk_id}.qcow2`
+    /// 2. Insert DB record (with JSON blob)
+    /// 3. Record the source box as a dependent when its disk now reads through
+    ///    the base, which is the case only for a stopped source
     ///
     /// Used by clone operations. Snapshots use `SnapshotManager` instead.
     pub(crate) fn create_base_disk(
@@ -112,14 +113,14 @@ impl BaseDiskManager {
         kind: BaseDiskKind,
         name: Option<&str>,
         source_box_id: &str,
+        vm: SourceVm,
     ) -> BoxliteResult<BaseDisk> {
         let base_disk_id = BaseDiskIDMint::mint();
 
         let container = source_disks_dir.join(disk_filenames::CONTAINER_DISK);
 
-        // Fork: move container → bases/{id}.qcow2, create COW child at original path
         let base_file = self.bases_dir.join(format!("{}.qcow2", base_disk_id));
-        let forked = super::fork_qcow2(&container, &base_file)?;
+        let forked = super::fork_qcow2(&container, &base_file, vm)?;
         let disk_info = super::DiskInfo::from(&forked);
         // forked is persistent (won't be deleted on drop)
 
@@ -135,8 +136,9 @@ impl BaseDiskManager {
         };
         self.store.insert(&disk)?;
 
-        // Track the source box's dependency on this base disk.
-        self.store.add_ref(&disk.id, source_box_id)?;
+        if vm == SourceVm::Stopped {
+            self.store.add_ref(&disk.id, source_box_id)?;
+        }
 
         Ok(disk)
     }
@@ -147,9 +149,8 @@ impl BaseDiskManager {
     /// over that fork's base. Cloning from the existing base keeps the backing
     /// chain of a repeatedly cloned box at a constant depth.
     ///
-    /// The caller must ensure the box has no running VM. A VM keeps writing
-    /// through the file it opened, so the overlay at the disk path says nothing
-    /// about the live disk's contents.
+    /// The caller must ensure the box has no running VM, which could allocate
+    /// clusters in the overlay after this check.
     pub(crate) fn unmodified_clone_base(
         &self,
         source_disks_dir: &Path,
@@ -362,7 +363,13 @@ mod tests {
         write_qcow2_with_backing(&box_disks.join(disk_filenames::CONTAINER_DISK), None);
 
         let disk = mgr
-            .create_base_disk(&box_disks, BaseDiskKind::Snapshot, Some("snap-1"), "box-1")
+            .create_base_disk(
+                &box_disks,
+                BaseDiskKind::Snapshot,
+                Some("snap-1"),
+                "box-1",
+                SourceVm::Stopped,
+            )
             .unwrap();
 
         // Source disk should be replaced with a COW child
@@ -396,7 +403,13 @@ mod tests {
         write_qcow2_with_backing(&box_disks.join(disk_filenames::CONTAINER_DISK), None);
 
         let disk = mgr
-            .create_base_disk(&box_disks, BaseDiskKind::CloneBase, None, "box-1")
+            .create_base_disk(
+                &box_disks,
+                BaseDiskKind::CloneBase,
+                None,
+                "box-1",
+                SourceVm::Stopped,
+            )
             .unwrap();
 
         // create_base_disk should have added a ref for the source box
@@ -414,7 +427,13 @@ mod tests {
         write_qcow2_with_backing(&box_disks.join(disk_filenames::CONTAINER_DISK), None);
 
         let disk = mgr
-            .create_base_disk(&box_disks, BaseDiskKind::Snapshot, Some("snap-1"), "box-1")
+            .create_base_disk(
+                &box_disks,
+                BaseDiskKind::Snapshot,
+                Some("snap-1"),
+                "box-1",
+                SourceVm::Stopped,
+            )
             .unwrap();
 
         // ID should be 8 characters (BaseDiskID length)
@@ -437,11 +456,23 @@ mod tests {
         write_qcow2_with_backing(&box_disks.join(disk_filenames::CONTAINER_DISK), None);
 
         let bd1 = mgr
-            .create_base_disk(&box_disks, BaseDiskKind::CloneBase, None, "box-1")
+            .create_base_disk(
+                &box_disks,
+                BaseDiskKind::CloneBase,
+                None,
+                "box-1",
+                SourceVm::Stopped,
+            )
             .unwrap();
 
         let bd2 = mgr
-            .create_base_disk(&box_disks, BaseDiskKind::CloneBase, None, "box-1")
+            .create_base_disk(
+                &box_disks,
+                BaseDiskKind::CloneBase,
+                None,
+                "box-1",
+                SourceVm::Stopped,
+            )
             .unwrap();
 
         // Verify ancestry via filesystem: bd2's backing chain includes bd1
@@ -483,6 +514,75 @@ mod tests {
     }
 
     #[test]
+    fn test_live_fork_leaves_the_source_disk_in_place() {
+        use std::os::unix::fs::MetadataExt;
+        let (dir, mgr) = setup();
+        let box_disks = setup_source_box(&dir);
+        let container = box_disks.join(disk_filenames::CONTAINER_DISK);
+        let inode = std::fs::metadata(&container).unwrap().ino();
+        let backing = crate::disk::read_backing_file_path(&container).unwrap();
+
+        let base = mgr
+            .create_base_disk(
+                &box_disks,
+                BaseDiskKind::CloneBase,
+                None,
+                "box-1",
+                SourceVm::Live,
+            )
+            .unwrap();
+        let base_file = base.disk_info.to_path_buf();
+
+        assert_eq!(std::fs::metadata(&container).unwrap().ino(), inode);
+        assert_eq!(
+            crate::disk::read_backing_file_path(&container).unwrap(),
+            backing
+        );
+        assert_eq!(
+            crate::disk::read_backing_file_path(&base_file).unwrap(),
+            backing
+        );
+        assert!(!mgr.store().has_dependents(&base.id).unwrap());
+
+        allocate_first_cluster(&container);
+        assert!(!Qcow2Helper::is_empty_overlay(&container).unwrap());
+        assert!(Qcow2Helper::is_empty_overlay(&base_file).unwrap());
+    }
+
+    #[test]
+    fn test_live_fork_base_is_collected_without_dependents() {
+        let (dir, mgr) = setup();
+        let box_disks = setup_source_box(&dir);
+        let parent = mgr
+            .create_base_disk(
+                &box_disks,
+                BaseDiskKind::CloneBase,
+                None,
+                "box-1",
+                SourceVm::Stopped,
+            )
+            .unwrap();
+        let live = mgr
+            .create_base_disk(
+                &box_disks,
+                BaseDiskKind::CloneBase,
+                None,
+                "box-1",
+                SourceVm::Live,
+            )
+            .unwrap();
+        mgr.store().add_ref(&live.id, "clone").unwrap();
+
+        mgr.try_gc_base(&live.id);
+        assert!(live.disk_info.as_path().exists());
+
+        mgr.store().remove_all_refs_for_box("clone").unwrap();
+        mgr.try_gc_base(&live.id);
+        assert!(!live.disk_info.as_path().exists());
+        assert!(parent.disk_info.as_path().exists());
+    }
+
+    #[test]
     fn test_unmodified_clone_base_requires_an_earlier_fork() {
         let (dir, mgr) = setup();
         let box_disks = setup_source_box(&dir);
@@ -495,7 +595,13 @@ mod tests {
         let (dir, mgr) = setup();
         let box_disks = setup_source_box(&dir);
         let base = mgr
-            .create_base_disk(&box_disks, BaseDiskKind::CloneBase, None, "box-1")
+            .create_base_disk(
+                &box_disks,
+                BaseDiskKind::CloneBase,
+                None,
+                "box-1",
+                SourceVm::Stopped,
+            )
             .unwrap();
 
         let reused = mgr.unmodified_clone_base(&box_disks).unwrap().unwrap();
@@ -509,8 +615,14 @@ mod tests {
     fn test_unmodified_clone_base_ignores_snapshots() {
         let (dir, mgr) = setup();
         let box_disks = setup_source_box(&dir);
-        mgr.create_base_disk(&box_disks, BaseDiskKind::Snapshot, Some("snap-1"), "box-1")
-            .unwrap();
+        mgr.create_base_disk(
+            &box_disks,
+            BaseDiskKind::Snapshot,
+            Some("snap-1"),
+            "box-1",
+            SourceVm::Stopped,
+        )
+        .unwrap();
 
         assert!(mgr.unmodified_clone_base(&box_disks).unwrap().is_none());
     }
