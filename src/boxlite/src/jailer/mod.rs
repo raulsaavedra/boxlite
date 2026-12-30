@@ -801,6 +801,36 @@ mod tests {
     }
 
     #[test]
+    fn test_build_path_access_includes_raw_base_of_deep_clone_chain() {
+        let dir = tempdir().unwrap();
+        let home_dir = dir.path().join("home");
+        let layout = test_layout(home_dir.join("boxes").join("test-box"));
+        std::fs::create_dir_all(layout.disks_dir()).unwrap();
+        let images_dir = home_dir.join("images").join("disk-images");
+        let bases_dir = home_dir.join("bases");
+        std::fs::create_dir_all(&images_dir).unwrap();
+        std::fs::create_dir_all(&bases_dir).unwrap();
+
+        let raw_base = images_dir.join("image.ext4");
+        std::fs::write(&raw_base, vec![0u8; 4096]).unwrap();
+        let mut top = raw_base.clone();
+        for layer in 0..12 {
+            let path = bases_dir.join(format!("layer-{layer}.qcow2"));
+            crate::disk::qcow2::write_test_qcow2(&path, Some(&top.to_string_lossy()));
+            top = path;
+        }
+        crate::disk::qcow2::write_test_qcow2(&layout.disk_path(), Some(&top.to_string_lossy()));
+
+        let paths = build_path_access(&layout, &[]);
+
+        let grant = paths
+            .iter()
+            .find(|p| p.path == raw_base)
+            .expect("the raw image under a deep clone chain must be readable");
+        assert!(!grant.writable);
+    }
+
+    #[test]
     fn test_build_path_access_volumes() {
         let dir = tempdir().unwrap();
         let box_dir = dir.path().to_path_buf();

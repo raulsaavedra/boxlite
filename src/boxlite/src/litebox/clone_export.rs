@@ -34,6 +34,7 @@ impl BoxImpl {
     ///
     /// Three-phase flow (snapshot-as-base):
     ///   A. Inside quiesce bracket (VM paused): create disk layer (rename + COW child).
+    ///      A stopped source with no writes since its last clone reuses that layer.
     ///   B. Outside quiesce bracket (VM resumed): create N thin overlay headers.
     ///   C. Provision each clone and increment layer ref count.
     pub(crate) async fn clone_boxes(
@@ -74,8 +75,17 @@ impl BoxImpl {
         let layer = {
             let src_disks = src_disks.clone();
             let source_box_id = source_box_id.clone();
+            let source_has_no_vm = {
+                let status = self.state.read().status;
+                status.is_stopped() || status.is_configured()
+            };
 
             self.with_quiesce_async(async {
+                if source_has_no_vm
+                    && let Some(base) = rt.base_disk_mgr.unmodified_clone_base(&src_disks)?
+                {
+                    return Ok(base);
+                }
                 rt.base_disk_mgr.create_base_disk(
                     &src_disks,
                     BaseDiskKind::CloneBase,

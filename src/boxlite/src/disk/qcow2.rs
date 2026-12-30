@@ -2,8 +2,9 @@
 //!
 //! Creates and manages qcow2 disk images for Box block devices.
 
+use std::collections::HashSet;
 use std::fs::OpenOptions;
-use std::io::{ErrorKind, Read, Write};
+use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -239,6 +240,50 @@ impl Qcow2Helper {
     pub fn qcow2_virtual_size(path: &Path) -> BoxliteResult<u64> {
         let header = Self::read_qcow2_header(path)?;
         Ok(header.size)
+    }
+
+    /// Return true when a qcow2 overlay holds no data of its own.
+    ///
+    /// Every guest read then resolves in the backing file, so the overlay and
+    /// its backing file describe the same disk. An overlay with internal
+    /// snapshots or incompatible feature bits (such as a dirty refcount) is
+    /// reported as holding data.
+    pub(crate) fn is_empty_overlay(path: &Path) -> BoxliteResult<bool> {
+        let read_error = |e: std::io::Error| {
+            BoxliteError::Storage(format!(
+                "Failed to read qcow2 overlay {}: {}",
+                path.display(),
+                e
+            ))
+        };
+
+        Self::read_qcow2_header(path)?;
+        let mut file = std::fs::File::open(path).map_err(read_error)?;
+        let mut header = [0u8; 80];
+        file.read_exact(&mut header).map_err(read_error)?;
+
+        let field_u32 = |at: usize| u32::from_be_bytes(header[at..at + 4].try_into().unwrap());
+        let field_u64 = |at: usize| u64::from_be_bytes(header[at..at + 8].try_into().unwrap());
+        let version = field_u32(4);
+        let backing_offset = field_u64(8);
+        let l1_entries = field_u32(36);
+        let l1_offset = field_u64(40);
+        let snapshot_count = field_u32(60);
+        let incompatible_features = if version >= 3 { field_u64(72) } else { 0 };
+
+        if backing_offset == 0
+            || l1_entries == 0
+            || l1_offset == 0
+            || snapshot_count != 0
+            || incompatible_features != 0
+        {
+            return Ok(false);
+        }
+
+        file.seek(SeekFrom::Start(l1_offset)).map_err(read_error)?;
+        let mut l1_table = vec![0u8; l1_entries as usize * 8];
+        file.read_exact(&mut l1_table).map_err(read_error)?;
+        Ok(l1_table.iter().all(|byte| *byte == 0))
     }
 
     /// Flatten a QCOW2 backing chain into a standalone QCOW2 file.
@@ -1063,19 +1108,20 @@ pub fn set_backing_file_path(qcow2_path: &Path, new_backing: &Path) -> BoxliteRe
     Ok(())
 }
 
-/// Maximum depth for backing chain walks (prevents infinite loops from circular refs).
-const MAX_BACKING_CHAIN_DEPTH: usize = 8;
-
 /// Walk a qcow2 backing chain, returning all backing file paths.
 ///
 /// Follows backing references from `path` until: no backing, file missing,
-/// read error, or depth limit. Returns partial results on error.
+/// read error, or a file already visited. Returns partial results on error.
 /// Does NOT include `path` itself.
+///
+/// Chains have no depth limit: the sandbox grants read access to exactly the
+/// files returned here, so an omitted layer makes the disk unreadable to the VM.
 pub fn read_backing_chain(path: &Path) -> Vec<PathBuf> {
     let mut chain = Vec::new();
     let mut current = path.to_path_buf();
+    let mut visited = HashSet::from([canonical_or_same(path)]);
 
-    for _ in 0..MAX_BACKING_CHAIN_DEPTH {
+    loop {
         match has_qcow2_magic(&current) {
             Ok(true) => {}
             Ok(false) => {
@@ -1101,6 +1147,14 @@ pub fn read_backing_chain(path: &Path) -> Vec<PathBuf> {
                 if !backing_path.exists() {
                     break;
                 }
+                if !visited.insert(canonical_or_same(&backing_path)) {
+                    tracing::warn!(
+                        path = %current.display(),
+                        backing = %backing_path.display(),
+                        "Circular qcow2 backing reference — returning partial chain"
+                    );
+                    break;
+                }
                 chain.push(backing_path.clone());
                 current = backing_path;
             }
@@ -1117,6 +1171,10 @@ pub fn read_backing_chain(path: &Path) -> Vec<PathBuf> {
     }
 
     chain
+}
+
+fn canonical_or_same(path: &Path) -> PathBuf {
+    path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
 }
 
 /// Return true when `path` starts with the QCOW2 magic (`QFI\xfb`).
@@ -1523,6 +1581,81 @@ mod tests {
         let chain = read_backing_chain(&qcow2_path);
 
         assert_eq!(chain, vec![raw_path]);
+    }
+
+    #[test]
+    fn test_read_backing_chain_reaches_raw_base_of_deep_chain() {
+        let dir = TempDir::new().unwrap();
+        let raw_path = dir.path().join("base.ext4");
+        std::fs::write(&raw_path, vec![0u8; 4096]).unwrap();
+
+        let mut expected = vec![raw_path.clone()];
+        let mut top = raw_path;
+        for layer in 0..32 {
+            let path = dir.path().join(format!("layer-{layer}.qcow2"));
+            write_qcow2_with_backing(&path, Some(&top.to_string_lossy()));
+            expected.insert(0, path.clone());
+            top = path;
+        }
+
+        assert_eq!(read_backing_chain(&top), expected[1..]);
+        assert!(is_backing_dependency(expected.last().unwrap(), &top));
+    }
+
+    #[test]
+    fn test_read_backing_chain_ends_at_circular_reference() {
+        let dir = TempDir::new().unwrap();
+        let first = dir.path().join("first.qcow2");
+        let second = dir.path().join("second.qcow2");
+        write_qcow2_with_backing(&first, Some(&second.to_string_lossy()));
+        write_qcow2_with_backing(&second, Some(&first.to_string_lossy()));
+
+        assert_eq!(read_backing_chain(&first), vec![second]);
+    }
+
+    fn overlay(dir: &TempDir) -> PathBuf {
+        let raw_path = dir.path().join("base.ext4");
+        std::fs::write(&raw_path, vec![0u8; 4096]).unwrap();
+        let path = dir.path().join("overlay.qcow2");
+        Qcow2Helper::create_cow_child_disk(&raw_path, BackingFormat::Raw, &path, 64 << 30)
+            .unwrap()
+            .leak();
+        path
+    }
+
+    fn patch(path: &Path, offset: u64, bytes: &[u8]) {
+        let mut file = OpenOptions::new().write(true).open(path).unwrap();
+        file.seek(SeekFrom::Start(offset)).unwrap();
+        file.write_all(bytes).unwrap();
+    }
+
+    #[test]
+    fn test_new_overlay_is_empty() {
+        let dir = TempDir::new().unwrap();
+        assert!(Qcow2Helper::is_empty_overlay(&overlay(&dir)).unwrap());
+    }
+
+    #[test]
+    fn test_overlay_with_allocated_cluster_is_not_empty() {
+        let dir = TempDir::new().unwrap();
+        let path = overlay(&dir);
+        let l1_offset = 1u64 << CLUSTER_BITS;
+        let last_l1_entry = l1_offset + ((64u64 << 30) / (512 << 20) - 1) * 8;
+        patch(&path, last_l1_entry, &(1u64 << 63 | 4 << 16).to_be_bytes());
+
+        assert!(!Qcow2Helper::is_empty_overlay(&path).unwrap());
+    }
+
+    #[test]
+    fn test_overlay_with_snapshot_or_incompatible_feature_is_not_empty() {
+        let dir = TempDir::new().unwrap();
+        let path = overlay(&dir);
+        patch(&path, 60, &1u32.to_be_bytes());
+        assert!(!Qcow2Helper::is_empty_overlay(&path).unwrap());
+
+        patch(&path, 60, &0u32.to_be_bytes());
+        patch(&path, 72, &1u64.to_be_bytes());
+        assert!(!Qcow2Helper::is_empty_overlay(&path).unwrap());
     }
 
     #[test]

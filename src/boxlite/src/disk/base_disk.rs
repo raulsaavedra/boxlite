@@ -21,6 +21,7 @@ use std::path::{Path, PathBuf};
 use boxlite_shared::errors::BoxliteResult;
 use serde::{Deserialize, Serialize};
 
+use super::Qcow2Helper;
 use crate::db::base_disk::BaseDiskStore;
 use crate::runtime::id::{BaseDiskID, BaseDiskIDMint};
 
@@ -138,6 +139,37 @@ impl BaseDiskManager {
         self.store.add_ref(&disk.id, source_box_id)?;
 
         Ok(disk)
+    }
+
+    /// Return the clone base that a stopped box's container disk still equals.
+    ///
+    /// A box that has written nothing since its last fork has an empty overlay
+    /// over that fork's base. Cloning from the existing base keeps the backing
+    /// chain of a repeatedly cloned box at a constant depth.
+    ///
+    /// The caller must ensure the box has no running VM. A VM keeps writing
+    /// through the file it opened, so the overlay at the disk path says nothing
+    /// about the live disk's contents.
+    pub(crate) fn unmodified_clone_base(
+        &self,
+        source_disks_dir: &Path,
+    ) -> BoxliteResult<Option<BaseDisk>> {
+        let container = source_disks_dir.join(disk_filenames::CONTAINER_DISK);
+        let Some(base_path) = super::read_backing_file_path(&container)? else {
+            return Ok(None);
+        };
+        let Some(record) = self.store.find_by_base_path(&base_path)? else {
+            return Ok(None);
+        };
+        if record.kind() != BaseDiskKind::CloneBase
+            || !Path::new(&base_path).exists()
+            || !Qcow2Helper::is_empty_overlay(&container)?
+            || Qcow2Helper::qcow2_virtual_size(&container)?
+                != Qcow2Helper::qcow2_virtual_size(Path::new(&base_path))?
+        {
+            return Ok(None);
+        }
+        Ok(Some(record.disk))
     }
 
     /// Attempt to garbage-collect a clone base by ID and cascade to parent.
@@ -424,6 +456,63 @@ mod tests {
         // Both records should exist in DB
         assert!(mgr.store().find_by_id(&bd1.id).unwrap().is_some());
         assert!(mgr.store().find_by_id(&bd2.id).unwrap().is_some());
+    }
+
+    fn setup_source_box(dir: &TempDir) -> PathBuf {
+        let raw = dir.path().join("image.ext4");
+        std::fs::write(&raw, vec![0u8; 4096]).unwrap();
+        let box_disks = dir.path().join("boxes").join("box-1").join("disks");
+        Qcow2Helper::create_cow_child_disk(
+            &raw,
+            crate::disk::BackingFormat::Raw,
+            &box_disks.join(disk_filenames::CONTAINER_DISK),
+            1 << 30,
+        )
+        .unwrap()
+        .leak();
+        box_disks
+    }
+
+    fn allocate_first_cluster(disk: &Path) {
+        use std::io::{Seek, SeekFrom, Write};
+        let l1_offset = 1u64 << crate::disk::constants::qcow2::CLUSTER_BITS;
+        let mut file = std::fs::OpenOptions::new().write(true).open(disk).unwrap();
+        file.seek(SeekFrom::Start(l1_offset)).unwrap();
+        file.write_all(&(1u64 << 63 | 4 << 16).to_be_bytes())
+            .unwrap();
+    }
+
+    #[test]
+    fn test_unmodified_clone_base_requires_an_earlier_fork() {
+        let (dir, mgr) = setup();
+        let box_disks = setup_source_box(&dir);
+
+        assert!(mgr.unmodified_clone_base(&box_disks).unwrap().is_none());
+    }
+
+    #[test]
+    fn test_unmodified_clone_base_returns_the_last_fork_until_a_write() {
+        let (dir, mgr) = setup();
+        let box_disks = setup_source_box(&dir);
+        let base = mgr
+            .create_base_disk(&box_disks, BaseDiskKind::CloneBase, None, "box-1")
+            .unwrap();
+
+        let reused = mgr.unmodified_clone_base(&box_disks).unwrap().unwrap();
+        assert_eq!(reused.id, base.id);
+
+        allocate_first_cluster(&box_disks.join(disk_filenames::CONTAINER_DISK));
+        assert!(mgr.unmodified_clone_base(&box_disks).unwrap().is_none());
+    }
+
+    #[test]
+    fn test_unmodified_clone_base_ignores_snapshots() {
+        let (dir, mgr) = setup();
+        let box_disks = setup_source_box(&dir);
+        mgr.create_base_disk(&box_disks, BaseDiskKind::Snapshot, Some("snap-1"), "box-1")
+            .unwrap();
+
+        assert!(mgr.unmodified_clone_base(&box_disks).unwrap().is_none());
     }
 
     #[test]
